@@ -1,5 +1,6 @@
 # callkeep
-[![januscaler](https://img.shields.io/badge/powered_by-JanuScaler-b?style=for-the-badge&logo=Januscaler&logoColor=%238884ED&label=Powered%20By&labelColor=white&color=%238884ED)](https://januscaler.com)  
+
+[![januscaler](https://img.shields.io/badge/powered_by-JanuScaler-b?style=for-the-badge&logo=Januscaler&logoColor=%238884ED&label=Powered%20By&labelColor=white&color=%238884ED)](https://januscaler.com)
 
 [![pub package](https://img.shields.io/pub/v/januscaler_callkeep.svg)](https://pub.dartlang.org/packages/januscaler_callkeep)
 
@@ -238,6 +239,42 @@ Future<void> closeIncomingCall(
   await callKeep.endAllCalls();
 }
 ```
+
+### iOS PushKit incoming-call gating
+
+iOS VoIP pushes might arrive late or after your call has already ended. To avoid showing stale CallKit UIs, register an interceptor after `setup()` that can inspect the PushKit payload and decide whether CallKit should surface the call:
+
+```dart
+final callKeep = FlutterCallkeep();
+
+Future<void> configureCallkeep() async {
+  await callKeep.setup(
+    options: {
+      'ios': {'appName': 'CallKeepDemo'},
+      'android': {...},
+    },
+  );
+
+  await callKeep.setPushKitIncomingCallInterceptor(
+    (payload) async {
+      final uuid = payload['uuid']?.toString();
+      if (uuid == null) {
+        return false; // skip malformed push
+      }
+
+      final alreadyClosed = await callHasEnded(uuid);
+      return !alreadyClosed; // only display fresh calls
+    },
+    timeout: const Duration(seconds: 3),
+  );
+}
+```
+
+- Returning `true` allows CallKit to display the incoming call UI.
+- Returning `false` skips `reportNewIncomingCall`, preventing a ghost call.
+- The optional timeout keeps the UX responsive: if the callback does not finish in time the call is displayed automatically.
+
+Inside the interceptor you can consult your app state, hit your backend, or check any additional payload data before deciding.
 
 Pass in your own dialog UI for permissions alerts
 

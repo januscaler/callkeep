@@ -23,6 +23,8 @@ class FlutterCallkeep extends EventManager {
   static const MethodChannel _channel = MethodChannel('FlutterCallKeep.Method');
   static const MethodChannel _event = MethodChannel('FlutterCallKeep.Event');
   Future<bool> Function()? _showAlertDialog;
+  FutureOr<bool> Function(Map<String, dynamic> payload)?
+  _shouldDisplayIncomingPushCall;
 
   @override
   Logger logger = Logger();
@@ -41,6 +43,33 @@ class FlutterCallkeep extends EventManager {
       return;
     }
     await _setupIOS(options: options['ios']);
+  }
+
+  Future<void> setPushKitIncomingCallInterceptor(
+    FutureOr<bool> Function(Map<String, dynamic> payload)? handler, {
+    Duration timeout = const Duration(seconds: 2),
+  }) async {
+    if (!isIOS) {
+      _shouldDisplayIncomingPushCall = null;
+      return;
+    }
+    _shouldDisplayIncomingPushCall = handler;
+    if (handler == null) {
+      await _channel.invokeMethod<void>(
+        'configurePushKitIncomingCallHandling',
+        <String, dynamic>{'awaitApproval': false},
+      );
+      return;
+    }
+
+    final double timeoutSeconds = timeout.inMilliseconds <= 0
+        ? 0
+        : timeout.inMilliseconds / 1000.0;
+
+    await _channel.invokeMethod<void>(
+      'configurePushKitIncomingCallHandling',
+      <String, dynamic>{'awaitApproval': true, 'timeout': timeoutSeconds},
+    );
   }
 
   Future<void> registerPhoneAccount() async {
@@ -443,6 +472,68 @@ class FlutterCallkeep extends EventManager {
     return await _showAlertDialog!();
   }
 
+  Map<String, dynamic> _normalizePayloadMap(Map<dynamic, dynamic> rawPayload) {
+    final normalized = <String, dynamic>{};
+    rawPayload.forEach((dynamic key, dynamic value) {
+      if (key == null) {
+        return;
+      }
+      normalized[key.toString()] = value;
+    });
+    return normalized;
+  }
+
+  Future<void> _handleIncomingPushPayload(
+    Map<dynamic, dynamic> rawPayload,
+  ) async {
+    if (!isIOS) {
+      return;
+    }
+    final handler = _shouldDisplayIncomingPushCall;
+    if (handler == null) {
+      return;
+    }
+
+    final payload = _normalizePayloadMap(rawPayload);
+    final uuidValue = payload['uuid'];
+    if (uuidValue == null) {
+      logger.w(
+        '[CallKeep] No uuid found in PushKit payload, skipping interceptor.',
+      );
+      return;
+    }
+
+    bool shouldDisplay = true;
+    try {
+      final decision = await handler(payload);
+      if (decision != null) {
+        shouldDisplay = decision;
+      }
+    } catch (error, stack) {
+      logger.e(
+        '[CallKeep] PushKit interceptor failed',
+        error: error,
+        stackTrace: stack,
+      );
+    }
+
+    try {
+      await _channel.invokeMethod<void>(
+        'completePushKitIncomingCall',
+        <String, dynamic>{
+          'uuid': uuidValue.toString(),
+          'shouldDisplay': shouldDisplay,
+        },
+      );
+    } catch (error, stack) {
+      logger.e(
+        '[CallKeep] Failed to forward PushKit interceptor decision',
+        error: error,
+        stackTrace: stack,
+      );
+    }
+  }
+
   Future<void> setForegroundServiceSettings({
     required Map<String, String> settings,
   }) async {
@@ -482,7 +573,9 @@ class FlutterCallkeep extends EventManager {
         emit(CallKeepDidDisplayIncomingCall.fromMap(data));
         break;
       case 'CallKeepPushPayload':
-        emit(CallKeepPushPayload.fromMap(data));
+        final payloadEvent = CallKeepPushPayload.fromMap(data);
+        emit(payloadEvent);
+        unawaited(_handleIncomingPushPayload(payloadEvent.payload));
         break;
       case 'CallKeepDidPerformSetMutedCallAction':
         emit(CallKeepDidPerformSetMutedCallAction.fromMap(data));

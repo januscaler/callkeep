@@ -28,6 +28,11 @@
 static CXProvider *sharedProvider;
 static NSDictionary *settings;
 static NSObject<CallKeepPushDelegate> *_delegate;
+static BOOL shouldAwaitPushApproval = NO;
+static NSTimeInterval pushApprovalTimeout = 2.0;
+static NSMutableDictionary<NSString *, NSDictionary *> *pendingPushCallMetadata;
+static NSMutableDictionary<NSString *, id> *pendingPushCompletions;
+static NSMutableDictionary<NSString *, dispatch_block_t> *pendingPushTimeouts;
 
 - (instancetype)init {
 #ifdef DEBUG
@@ -58,6 +63,9 @@ static NSObject<CallKeepPushDelegate> *_delegate;
     [self.callKeepProvider invalidate];
   }
   sharedProvider = nil;
+  pendingPushCallMetadata = nil;
+  pendingPushCompletions = nil;
+  pendingPushTimeouts = nil;
 }
 
 - (BOOL)handleMethodCall:(FlutterMethodCall *)call
@@ -127,6 +135,35 @@ static NSObject<CallKeepPushDelegate> *_delegate;
   } else if ([@"reportUpdatedCall" isEqualToString:method]) {
     [self reportUpdatedCall:argsMap[@"uuid"]
           contactIdentifier:argsMap[@"callerName"]];
+    result(nil);
+  } else if ([@"configurePushKitIncomingCallHandling" isEqualToString:method]) {
+    shouldAwaitPushApproval = [argsMap[@"awaitApproval"] boolValue];
+    NSNumber *timeout = argsMap[@"timeout"];
+    if (timeout != nil && [timeout respondsToSelector:@selector(doubleValue)]) {
+      double providedTimeout = [timeout doubleValue];
+      if (providedTimeout >= 0) {
+        pushApprovalTimeout = providedTimeout;
+      }
+    }
+    if (!shouldAwaitPushApproval && [pendingPushCallMetadata count] > 0) {
+      NSArray<NSString *> *pendingUUIDs = [pendingPushCallMetadata allKeys];
+      for (NSString *uuid in pendingUUIDs) {
+        [self resolvePendingPushCallWithUUID:uuid shouldDisplay:YES reason:@"config-disable"];
+      }
+    }
+    result(nil);
+  } else if ([@"completePushKitIncomingCall" isEqualToString:method]) {
+    NSString *uuid = argsMap[@"uuid"];
+    if (uuid == nil || [uuid length] == 0) {
+      result([FlutterError errorWithCode:@"MISSING_UUID"
+                                 message:@"Missing uuid for completePushKitIncomingCall"
+                                 details:nil]);
+      return YES;
+    }
+    BOOL shouldDisplay = [argsMap[@"shouldDisplay"] boolValue];
+    [self resolvePendingPushCallWithUUID:uuid
+                           shouldDisplay:shouldDisplay
+                                   reason:@"callback"];
     result(nil);
   } else {
     return NO;
@@ -206,6 +243,108 @@ static NSObject<CallKeepPushDelegate> *_delegate;
   _delegate = delegate;
 }
 
+- (void)ensurePendingPushContainers {
+  if (pendingPushCallMetadata == nil) {
+    pendingPushCallMetadata = [NSMutableDictionary dictionary];
+  }
+  if (pendingPushCompletions == nil) {
+    pendingPushCompletions = [NSMutableDictionary dictionary];
+  }
+  if (pendingPushTimeouts == nil) {
+    pendingPushTimeouts = [NSMutableDictionary dictionary];
+  }
+}
+
+- (void)storePendingPushCallWithUUID:(NSString *)uuid
+                               handle:(NSString *)handle
+                           handleType:(NSString *)handleType
+                             hasVideo:(BOOL)hasVideo
+                           callerName:(NSString *)callerName
+                              payload:(NSDictionary *)payload
+                            completion:(void (^)(void))completion {
+  if (uuid == nil) {
+    return;
+  }
+  [self ensurePendingPushContainers];
+  NSMutableDictionary *metadata = [NSMutableDictionary dictionary];
+  metadata[@"uuid"] = uuid;
+  metadata[@"handle"] = handle ? handle : @"";
+  metadata[@"handleType"] = handleType ? handleType : @"number";
+  metadata[@"hasVideo"] = @(hasVideo);
+  metadata[@"callerName"] = callerName ? callerName : @"";
+  metadata[@"payload"] = payload ? payload : @{};
+  pendingPushCallMetadata[[uuid lowercaseString]] = metadata;
+  if (completion) {
+    pendingPushCompletions[[uuid lowercaseString]] = [completion copy];
+  }
+  if (pushApprovalTimeout > 0) {
+    __weak typeof(self) weakSelf = self;
+    dispatch_block_t timeoutBlock = dispatch_block_create(0, ^{
+      __strong typeof(weakSelf) strongSelf = weakSelf;
+      if (!strongSelf) {
+        return;
+      }
+      [strongSelf resolvePendingPushCallWithUUID:uuid
+                                   shouldDisplay:YES
+                                           reason:@"timeout"];
+    });
+    pendingPushTimeouts[[uuid lowercaseString]] = timeoutBlock;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                 (int64_t)(pushApprovalTimeout * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), timeoutBlock);
+  }
+}
+
+- (void)resolvePendingPushCallWithUUID:(NSString *)uuid
+                          shouldDisplay:(BOOL)shouldDisplay
+                                  reason:(NSString *)reason {
+  if (uuid == nil) {
+    return;
+  }
+  NSString *lowercaseUUID = [uuid lowercaseString];
+  NSDictionary *metadata = pendingPushCallMetadata[lowercaseUUID];
+  void (^completion)(void) = pendingPushCompletions[lowercaseUUID];
+  dispatch_block_t timeoutBlock = pendingPushTimeouts[lowercaseUUID];
+  if (timeoutBlock) {
+    [pendingPushTimeouts removeObjectForKey:lowercaseUUID];
+    dispatch_block_cancel(timeoutBlock);
+  }
+  [pendingPushCallMetadata removeObjectForKey:lowercaseUUID];
+  [pendingPushCompletions removeObjectForKey:lowercaseUUID];
+
+#ifdef DEBUG
+  NSLog(@"[CallKeep][resolvePendingPushCall] uuid = %@ shouldDisplay = %d reason = %@",
+        lowercaseUUID, shouldDisplay, reason);
+#endif
+
+  if (!metadata) {
+    if (!shouldDisplay && completion) {
+      completion();
+    }
+    return;
+  }
+
+  NSString *originalUUID = metadata[@"uuid"] ?: lowercaseUUID;
+  NSString *handle = metadata[@"handle"];
+  NSString *handleType = metadata[@"handleType"];
+  BOOL hasVideo = [metadata[@"hasVideo"] boolValue];
+  NSString *callerName = metadata[@"callerName"];
+  NSDictionary *payload = metadata[@"payload"];
+
+  if (shouldDisplay) {
+    [CallKeep reportNewIncomingCall:originalUUID
+                             handle:handle
+                         handleType:handleType
+                           hasVideo:hasVideo
+                         callerName:callerName
+                        fromPushKit:YES
+                            payload:payload
+              withCompletionHandler:completion];
+  } else if (completion) {
+    completion();
+  }
+}
+
 - (void)voipRegistration {
   PKPushRegistry *voipRegistry =
       [[PKPushRegistry alloc] initWithQueue:dispatch_get_main_queue()];
@@ -260,11 +399,38 @@ static NSObject<CallKeepPushDelegate> *_delegate;
     dic = [_delegate mapPushPayload:dic];
   }
 
-  CallKeep *callKeep = [CallKeep allocWithZone:nil];
-  [callKeep sendEventWithNameWrapper:CallKeepPushPayload
-                            body:dic];
+  NSMutableDictionary *mutablePayload;
+  if (dic && [dic isKindOfClass:[NSDictionary class]]) {
+    mutablePayload = [dic mutableCopy];
+  } else {
+    mutablePayload = [NSMutableDictionary dictionary];
+  }
 
-  if (!dic || dic[@"aps"] != nil) {
+  NSString *uuid = mutablePayload[@"uuid"];
+
+  if (uuid == nil) {
+    uuid = [self createUUID];
+    mutablePayload[@"uuid"] = uuid;
+  }
+
+  NSString *callerId = mutablePayload[@"caller_id"];
+  NSString *callerName = mutablePayload[@"caller_name"];
+  BOOL hasVideo = [mutablePayload[@"has_video"] boolValue];
+  NSString *callerIdType = mutablePayload[@"caller_id_type"];
+
+  if (callerIdType == nil || ![callerIdType isKindOfClass:[NSString class]] ||
+      [callerIdType length] == 0) {
+    callerIdType = @"number";
+    mutablePayload[@"caller_id_type"] = callerIdType;
+  }
+
+  mutablePayload[@"awaitingDisplayApproval"] = @(shouldAwaitPushApproval);
+  mutablePayload[@"autoDisplayTimeout"] = @(pushApprovalTimeout);
+
+  CallKeep *callKeep = [CallKeep allocWithZone:nil];
+  [callKeep sendEventWithNameWrapper:CallKeepPushPayload body:mutablePayload];
+
+  if (!mutablePayload || mutablePayload[@"aps"] != nil) {
     NSLog(@"Do not use the 'alert' format for push type %@.", payload.type);
     if (completion != nil) {
       completion();
@@ -272,26 +438,27 @@ static NSObject<CallKeepPushDelegate> *_delegate;
     return;
   }
 
-  NSString *uuid = dic[@"uuid"];
-  NSString *callerId = dic[@"caller_id"];
-  NSString *callerName = dic[@"caller_name"];
-  BOOL hasVideo = [dic[@"has_video"] boolValue];
-  NSString *callerIdType = dic[@"caller_id_type"];
+  NSLog(@"Got here %@.", [mutablePayload description]);
 
-  if (uuid == nil) {
-    uuid = [self createUUID];
+  if (!shouldAwaitPushApproval) {
+    [CallKeep reportNewIncomingCall:uuid
+                             handle:callerId
+                         handleType:callerIdType
+                           hasVideo:hasVideo
+                         callerName:callerName
+                        fromPushKit:YES
+                            payload:mutablePayload
+              withCompletionHandler:completion];
+    return;
   }
 
-  NSLog(@"Got here %@.", [dic description]);
-
-  [CallKeep reportNewIncomingCall:uuid
-                           handle:callerId
-                       handleType:callerIdType
-                         hasVideo:hasVideo
-                       callerName:callerName
-                      fromPushKit:YES
-                          payload:dic
-            withCompletionHandler:completion];
+    [self storePendingPushCallWithUUID:uuid
+                              handle:callerId
+                          handleType:callerIdType
+                            hasVideo:hasVideo
+                          callerName:callerName
+                             payload:mutablePayload
+                           completion:completion];
 }
 
 - (void)pushRegistry:(PKPushRegistry *)registry
