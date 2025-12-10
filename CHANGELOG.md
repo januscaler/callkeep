@@ -1,6 +1,8 @@
 # Changelog
 
 -----------------------------------------------
+[0.4.4]
+* support for pushkit call interceptor
 [0.4.3]
 * fix podspec to januscaler_callkeep 
 [0.4.2]
