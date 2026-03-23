@@ -49,6 +49,10 @@ continueUserActivity:(NSUserActivity * _Nonnull)userActivity
 
 + (void)setDelegate:(NSObject<CallKeepPushDelegate>* _Nullable)delegate;
 
+/// Register PushKit early (before Dart calls setup:) so that VoIP pushes
+/// arriving on cold start are received immediately.
++ (void)earlyVoipRegistration;
+
 + (void)reportNewIncomingCall:(NSString * _Nonnull)uuidString
                        handle:(NSString * _Nonnull)handle
                    handleType:(NSString * _Nonnull)handleType

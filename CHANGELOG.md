@@ -1,6 +1,13 @@
 # Changelog
 
 -----------------------------------------------
+[0.4.6]
+* [fix] Register PushKit early on cold start (earlyVoipRegistration) so VoIP pushes arriving before Dart calls setup are received immediately — prevents iOS from killing the app
+* [fix] Retain PKPushRegistry as static variable to prevent premature deallocation
+* [fix] Remove unnecessary null comparison warning in PushKit interceptor handler
+* [chore] Bump minimum Dart SDK to 2.15.0 (required for unawaited)
+* [chore] Fix .gitignore to not ignore checked-in android/gradle.properties
+
 [0.4.5]
 * [fix] Fix duplicate UUID error (CXErrorCodeIncomingCallErrorCallUUIDAlreadyExists) by checking CXCallObserver before reporting incoming calls
 * [fix] Handle CallKit errors in reportNewIncomingCall completion block — end failed calls to prevent ghost calls

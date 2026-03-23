@@ -1,6 +1,6 @@
 name: januscaler_callkeep
 description: iOS CallKit framework and Android ConnectionService for Flutter.
-version: 0.4.5
+version: 0.4.6
 homepage: https://github.com/januscaler/callkeep
 
 environment:

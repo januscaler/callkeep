@@ -13,7 +13,9 @@
 @implementation CallKeep {
   NSOperatingSystemVersion _version;
   bool _hasListeners;
+  bool _setupComplete;
   NSMutableArray *_delayedEvents;
+  NSMutableArray *_delayedPushPayloadEvents;
 }
 
 - (FlutterMethodChannel *)eventChannel {
@@ -28,8 +30,25 @@
 static CXProvider *sharedProvider;
 static NSDictionary *settings;
 static NSObject<CallKeepPushDelegate> *_delegate;
-static BOOL shouldAwaitPushApproval = NO;
-static NSTimeInterval pushApprovalTimeout = 2.0;
+static PKPushRegistry *_voipRegistry;
+static NSString *const kCallKeepAwaitPushApproval = @"CallKeepAwaitPushApproval";
+static NSString *const kCallKeepPushApprovalTimeout = @"CallKeepPushApprovalTimeout";
+
+static BOOL shouldAwaitPushApproval_get(void) {
+  return [[NSUserDefaults standardUserDefaults] boolForKey:kCallKeepAwaitPushApproval];
+}
+static void shouldAwaitPushApproval_set(BOOL value) {
+  [[NSUserDefaults standardUserDefaults] setBool:value forKey:kCallKeepAwaitPushApproval];
+  [[NSUserDefaults standardUserDefaults] synchronize];
+}
+static NSTimeInterval pushApprovalTimeout_get(void) {
+  NSTimeInterval t = [[NSUserDefaults standardUserDefaults] doubleForKey:kCallKeepPushApprovalTimeout];
+  return t > 0 ? t : 2.0;
+}
+static void pushApprovalTimeout_set(NSTimeInterval value) {
+  [[NSUserDefaults standardUserDefaults] setDouble:value forKey:kCallKeepPushApprovalTimeout];
+  [[NSUserDefaults standardUserDefaults] synchronize];
+}
 static NSMutableDictionary<NSString *, NSDictionary *> *pendingPushCallMetadata;
 static NSMutableDictionary<NSString *, id> *pendingPushCompletions;
 static NSMutableDictionary<NSString *, dispatch_block_t> *pendingPushTimeouts;
@@ -40,6 +59,8 @@ static NSMutableDictionary<NSString *, dispatch_block_t> *pendingPushTimeouts;
 #endif
   if (self = [super init]) {
     _delayedEvents = [NSMutableArray array];
+    _delayedPushPayloadEvents = [NSMutableArray array];
+    _setupComplete = false;
   }
   return self;
 }
@@ -137,20 +158,23 @@ static NSMutableDictionary<NSString *, dispatch_block_t> *pendingPushTimeouts;
           contactIdentifier:argsMap[@"callerName"]];
     result(nil);
   } else if ([@"configurePushKitIncomingCallHandling" isEqualToString:method]) {
-    shouldAwaitPushApproval = [argsMap[@"awaitApproval"] boolValue];
+    shouldAwaitPushApproval_set([argsMap[@"awaitApproval"] boolValue]);
     NSNumber *timeout = argsMap[@"timeout"];
     if (timeout != nil && [timeout respondsToSelector:@selector(doubleValue)]) {
       double providedTimeout = [timeout doubleValue];
       if (providedTimeout >= 0) {
-        pushApprovalTimeout = providedTimeout;
+        pushApprovalTimeout_set(providedTimeout);
       }
     }
-    if (!shouldAwaitPushApproval && [pendingPushCallMetadata count] > 0) {
+    if (!shouldAwaitPushApproval_get() && [pendingPushCallMetadata count] > 0) {
       NSArray<NSString *> *pendingUUIDs = [pendingPushCallMetadata allKeys];
       for (NSString *uuid in pendingUUIDs) {
         [self resolvePendingPushCallWithUUID:uuid shouldDisplay:YES reason:@"config-disable"];
       }
     }
+    // Now that the Dart interceptor handler is registered, flush any held
+    // push payload events so the interceptor can process them.
+    [self flushDelayedPushPayloadEvents];
     result(nil);
   } else if ([@"completePushKitIncomingCall" isEqualToString:method]) {
     NSString *uuid = argsMap[@"uuid"];
@@ -174,7 +198,44 @@ static NSMutableDictionary<NSString *, dispatch_block_t> *pendingPushTimeouts;
 - (void)startObserving {
   _hasListeners = YES;
   if ([_delayedEvents count] > 0) {
-    [self sendEventWithName:CallKeepDidLoadWithEvents body:_delayedEvents];
+    // Flush all delayed events EXCEPT CallKeepPushPayload events.
+    // Push payload events must wait for configurePushKitIncomingCallHandling
+    // so that the Dart interceptor handler is already registered when they arrive.
+    NSMutableArray *nonPushEvents = [NSMutableArray array];
+    if (_delayedPushPayloadEvents == nil) {
+      _delayedPushPayloadEvents = [NSMutableArray array];
+    }
+    for (NSDictionary *event in _delayedEvents) {
+      if ([event[@"name"] isEqualToString:CallKeepPushPayload]) {
+        [_delayedPushPayloadEvents addObject:event];
+      } else {
+        [nonPushEvents addObject:event];
+      }
+    }
+    [_delayedEvents removeAllObjects];
+    for (NSDictionary *event in nonPushEvents) {
+      [self sendEventWithName:event[@"name"] body:event[@"body"]];
+    }
+#ifdef DEBUG
+    NSLog(@"[CallKeep][startObserving] flushed %lu non-push events, held %lu push payload events",
+          (unsigned long)[nonPushEvents count],
+          (unsigned long)[_delayedPushPayloadEvents count]);
+#endif
+  }
+}
+
+- (void)flushDelayedPushPayloadEvents {
+  if (_delayedPushPayloadEvents == nil || [_delayedPushPayloadEvents count] == 0) {
+    return;
+  }
+#ifdef DEBUG
+  NSLog(@"[CallKeep][flushDelayedPushPayloadEvents] flushing %lu push payload events",
+        (unsigned long)[_delayedPushPayloadEvents count]);
+#endif
+  NSArray *events = [_delayedPushPayloadEvents copy];
+  [_delayedPushPayloadEvents removeAllObjects];
+  for (NSDictionary *event in events) {
+    [self sendEventWithName:event[@"name"] body:event[@"body"]];
   }
 }
 
@@ -183,6 +244,18 @@ static NSMutableDictionary<NSString *, dispatch_block_t> *pendingPushTimeouts;
 }
 
 - (void)sendEventWithName:(NSString *)name body:(id)body {
+  if (!_hasListeners) {
+    // Flutter Dart handler is not yet registered (cold start from PushKit).
+    // Queue the event so it is replayed once startObserving is called.
+    if (_delayedEvents == nil) {
+      _delayedEvents = [NSMutableArray array];
+    }
+    [_delayedEvents addObject:@{@"name": name, @"body": body ?: @{}}];
+#ifdef DEBUG
+    NSLog(@"[CallKeep][sendEventWithName] queued event '%@' (_hasListeners=NO)", name);
+#endif
+    return;
+  }
   [self.eventChannel invokeMethod:name arguments:body];
 }
 
@@ -235,6 +308,11 @@ static NSMutableDictionary<NSString *, dispatch_block_t> *pendingPushTimeouts;
   self.callKeepProvider = sharedProvider;
   [self.callKeepProvider setDelegate:self queue:nil];
   [self voipRegistration];
+
+  _setupComplete = true;
+
+  // Mark Dart as ready and flush any events that arrived before the engine was up.
+  [self startObserving];
 }
 
 #pragma mark - PushKit
@@ -277,13 +355,19 @@ static NSMutableDictionary<NSString *, dispatch_block_t> *pendingPushTimeouts;
   if (completion) {
     pendingPushCompletions[[uuid lowercaseString]] = [completion copy];
   }
-  // Always schedule a safety timeout. If pushApprovalTimeout is 0 or negative,
-  // use a 5-second fallback to guarantee the PushKit completion handler is
-  // eventually called (Apple terminates the app if it is not).
-  static const NSTimeInterval kMinSafetyTimeout = 5.0;
-  NSTimeInterval effectiveTimeout = pushApprovalTimeout > 0
-      ? pushApprovalTimeout
-      : kMinSafetyTimeout;
+  // Always schedule a safety timeout. Apple REQUIRES reportNewIncomingCall
+  // within a few seconds of PushKit delivery, or the app is terminated.
+  // Cap at 3 seconds regardless of what Dart configured, to stay safely within
+  // Apple's deadline.
+  static const NSTimeInterval kMaxSafetyTimeout = 3.0;
+  static const NSTimeInterval kMinSafetyTimeout = 2.0;
+  NSTimeInterval currentTimeout = pushApprovalTimeout_get();
+  NSTimeInterval effectiveTimeout;
+  if (currentTimeout > 0) {
+    effectiveTimeout = MIN(currentTimeout, kMaxSafetyTimeout);
+  } else {
+    effectiveTimeout = kMinSafetyTimeout;
+  }
 
   __weak typeof(self) weakSelf = self;
   dispatch_block_t timeoutBlock = dispatch_block_create(0, ^{
@@ -324,9 +408,15 @@ static NSMutableDictionary<NSString *, dispatch_block_t> *pendingPushTimeouts;
 #endif
 
   if (!metadata) {
-    // Metadata was already consumed (e.g., duplicate resolution).
-    // The original resolution already called reportNewIncomingCallWithUUID:.
-    // We just need to ensure the PushKit completion handler is invoked.
+    // Metadata was already consumed (e.g., duplicate resolution) or the call
+    // was reported directly on cold start without the pending mechanism.
+    // If shouldDisplay is NO, end the already-reported call in CallKit.
+    if (!shouldDisplay) {
+#ifdef DEBUG
+      NSLog(@"[CallKeep][resolvePendingPushCall] no pending metadata but shouldDisplay=NO – ending call %@", lowercaseUUID);
+#endif
+      [CallKeep endCallWithUUID:lowercaseUUID reason:2];
+    }
     if (completion) {
       completion();
     }
@@ -389,10 +479,45 @@ static NSMutableDictionary<NSString *, dispatch_block_t> *pendingPushTimeouts;
 }
 
 - (void)voipRegistration {
-  PKPushRegistry *voipRegistry =
+  if (_voipRegistry != nil) {
+    // Already registered (e.g. via early registration in registerWithRegistrar).
+    // Just ensure the delegate is set to the current singleton.
+    _voipRegistry.delegate = self;
+    return;
+  }
+  _voipRegistry =
       [[PKPushRegistry alloc] initWithQueue:dispatch_get_main_queue()];
-  voipRegistry.delegate = self;
-  voipRegistry.desiredPushTypes = [NSSet setWithObject:PKPushTypeVoIP];
+  _voipRegistry.delegate = self;
+  _voipRegistry.desiredPushTypes = [NSSet setWithObject:PKPushTypeVoIP];
+}
+
+/// Called early during plugin registration (before Dart setup:) so that PushKit
+/// pushes arriving on cold start are received immediately.  The CallKeep
+/// singleton is used as the PKPushRegistry delegate.
++ (void)earlyVoipRegistration {
+  if (_voipRegistry != nil) {
+    return;
+  }
+  CallKeep *callKeep = [CallKeep allocWithZone:nil];
+
+  // Ensure the CXProvider exists and the singleton is its delegate so that
+  // CallKit actions (answer, end, etc.) are forwarded even before setup:.
+  [CallKeep initCallKitProvider];
+  if (sharedProvider != nil) {
+    callKeep.callKeepProvider = sharedProvider;
+    [sharedProvider setDelegate:callKeep queue:nil];
+  }
+  if (callKeep.callKeepCallController == nil) {
+    callKeep.callKeepCallController = [[CXCallController alloc] init];
+  }
+
+  _voipRegistry =
+      [[PKPushRegistry alloc] initWithQueue:dispatch_get_main_queue()];
+  _voipRegistry.delegate = callKeep;
+  _voipRegistry.desiredPushTypes = [NSSet setWithObject:PKPushTypeVoIP];
+#ifdef DEBUG
+  NSLog(@"[CallKeep][earlyVoipRegistration] PKPushRegistry created and delegate set");
+#endif
 }
 
 - (void)pushRegistry:(PKPushRegistry *)registry
@@ -467,8 +592,8 @@ static NSMutableDictionary<NSString *, dispatch_block_t> *pendingPushTimeouts;
     mutablePayload[@"caller_id_type"] = callerIdType;
   }
 
-  mutablePayload[@"awaitingDisplayApproval"] = @(shouldAwaitPushApproval);
-  mutablePayload[@"autoDisplayTimeout"] = @(pushApprovalTimeout);
+  mutablePayload[@"awaitingDisplayApproval"] = @(shouldAwaitPushApproval_get());
+  mutablePayload[@"autoDisplayTimeout"] = @(pushApprovalTimeout_get());
 
   CallKeep *callKeep = [CallKeep allocWithZone:nil];
   [callKeep sendEventWithNameWrapper:CallKeepPushPayload body:mutablePayload];
@@ -498,7 +623,28 @@ static NSMutableDictionary<NSString *, dispatch_block_t> *pendingPushTimeouts;
 
   NSLog(@"Got here %@.", [mutablePayload description]);
 
-  if (!shouldAwaitPushApproval) {
+  // On cold start (setup: has not been called yet), we MUST report the call
+  // immediately to CallKit.  Apple requires reportNewIncomingCall within a few
+  // seconds of a PushKit push or the app is terminated.  The Dart-side
+  // interceptor cannot run until the Flutter engine is fully initialized, so
+  // we skip the interceptor and show the call.  If Dart later determines the
+  // call is stale it can end it.
+  if (!_setupComplete) {
+#ifdef DEBUG
+    NSLog(@"[CallKeep][push] cold start – reporting call immediately (setup not yet called)");
+#endif
+    [CallKeep reportNewIncomingCall:uuid
+                             handle:callerId
+                         handleType:callerIdType
+                           hasVideo:hasVideo
+                         callerName:callerName
+                        fromPushKit:YES
+                            payload:mutablePayload
+              withCompletionHandler:completion];
+    return;
+  }
+
+  if (!shouldAwaitPushApproval_get()) {
     [CallKeep reportNewIncomingCall:uuid
                              handle:callerId
                          handleType:callerIdType

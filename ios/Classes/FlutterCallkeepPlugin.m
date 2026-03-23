@@ -14,6 +14,12 @@ static id _instance;
 
 + (void)registerWithRegistrar:(NSObject<FlutterPluginRegistrar>*)registrar {
     if (_instance == nil) {
+        // Register PushKit early so that VoIP pushes arriving on cold start
+        // (before Dart calls setup:) are received and can report to CallKit
+        // immediately.  This prevents iOS from killing the app for failing
+        // to call reportNewIncomingCall in time.
+        [CallKeep earlyVoipRegistration];
+
         FlutterMethodChannel* channel = [FlutterMethodChannel
                                          methodChannelWithName:@"FlutterCallKeep.Method"
                                          binaryMessenger:[registrar messenger]];
