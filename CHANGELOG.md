@@ -1,6 +1,17 @@
 # Changelog
 
 -----------------------------------------------
+[0.4.5]
+* [fix] Fix duplicate UUID error (CXErrorCodeIncomingCallErrorCallUUIDAlreadyExists) by checking CXCallObserver before reporting incoming calls
+* [fix] Handle CallKit errors in reportNewIncomingCall completion block — end failed calls to prevent ghost calls
+* [fix] PushKit compliance (iOS 13+): report-and-immediately-end call when shouldDisplay is NO, instead of skipping reportNewIncomingCallWithUUID (which caused app termination)
+* [fix] PushKit compliance (iOS 13+): report-and-immediately-end call for malformed VoIP pushes with aps payload, instead of calling completion without reporting
+* [fix] PushKit compliance: always invoke PushKit completion handler when pending metadata is already consumed
+* [fix] Add safety timeout floor (5s) to guarantee PushKit completion handler is called even when pushApprovalTimeout is 0
+* [fix] Fix potential nil displayName crash in continueUserActivity handler
+* [chore] Replace deprecated INStartAudioCallIntent/INStartVideoCallIntent with INStartCallIntent on iOS 13+
+* [chore] Replace deprecated CXProviderConfiguration initWithLocalizedName: with parameterless init on iOS 14+
+
 [0.4.4]
 * support for pushkit call interceptor
 [0.4.3]

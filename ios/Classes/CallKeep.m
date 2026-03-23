@@ -277,22 +277,28 @@ static NSMutableDictionary<NSString *, dispatch_block_t> *pendingPushTimeouts;
   if (completion) {
     pendingPushCompletions[[uuid lowercaseString]] = [completion copy];
   }
-  if (pushApprovalTimeout > 0) {
-    __weak typeof(self) weakSelf = self;
-    dispatch_block_t timeoutBlock = dispatch_block_create(0, ^{
-      __strong typeof(weakSelf) strongSelf = weakSelf;
-      if (!strongSelf) {
-        return;
-      }
-      [strongSelf resolvePendingPushCallWithUUID:uuid
-                                   shouldDisplay:YES
-                                           reason:@"timeout"];
-    });
-    pendingPushTimeouts[[uuid lowercaseString]] = timeoutBlock;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-                                 (int64_t)(pushApprovalTimeout * NSEC_PER_SEC)),
-                   dispatch_get_main_queue(), timeoutBlock);
-  }
+  // Always schedule a safety timeout. If pushApprovalTimeout is 0 or negative,
+  // use a 5-second fallback to guarantee the PushKit completion handler is
+  // eventually called (Apple terminates the app if it is not).
+  static const NSTimeInterval kMinSafetyTimeout = 5.0;
+  NSTimeInterval effectiveTimeout = pushApprovalTimeout > 0
+      ? pushApprovalTimeout
+      : kMinSafetyTimeout;
+
+  __weak typeof(self) weakSelf = self;
+  dispatch_block_t timeoutBlock = dispatch_block_create(0, ^{
+    __strong typeof(weakSelf) strongSelf = weakSelf;
+    if (!strongSelf) {
+      return;
+    }
+    [strongSelf resolvePendingPushCallWithUUID:uuid
+                                 shouldDisplay:YES
+                                         reason:@"timeout"];
+  });
+  pendingPushTimeouts[[uuid lowercaseString]] = timeoutBlock;
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                               (int64_t)(effectiveTimeout * NSEC_PER_SEC)),
+                 dispatch_get_main_queue(), timeoutBlock);
 }
 
 - (void)resolvePendingPushCallWithUUID:(NSString *)uuid
@@ -318,7 +324,10 @@ static NSMutableDictionary<NSString *, dispatch_block_t> *pendingPushTimeouts;
 #endif
 
   if (!metadata) {
-    if (!shouldDisplay && completion) {
+    // Metadata was already consumed (e.g., duplicate resolution).
+    // The original resolution already called reportNewIncomingCallWithUUID:.
+    // We just need to ensure the PushKit completion handler is invoked.
+    if (completion) {
       completion();
     }
     return;
@@ -340,8 +349,42 @@ static NSMutableDictionary<NSString *, dispatch_block_t> *pendingPushTimeouts;
                         fromPushKit:YES
                             payload:payload
               withCompletionHandler:completion];
-  } else if (completion) {
-    completion();
+  } else {
+    // Apple requires that every VoIP push MUST result in a call to
+    // reportNewIncomingCallWithUUID: before the PushKit completion handler runs.
+    // Failure to do so causes iOS to terminate the app (iOS 13+) and eventually
+    // revoke the PushKit token. So we report-and-immediately-end the call.
+    [CallKeep initCallKitProvider];
+    NSUUID *callUUID = [[NSUUID alloc] initWithUUIDString:originalUUID];
+    CXCallUpdate *callUpdate = [CallKeep createCallUpdate];
+    callUpdate.remoteHandle = [[CXHandle alloc] initWithType:[CallKeep getHandleType:handleType] value:handle];
+    callUpdate.hasVideo = hasVideo;
+    callUpdate.localizedCallerName = callerName;
+
+    [sharedProvider reportNewIncomingCallWithUUID:callUUID
+                                           update:callUpdate
+                                       completion:^(NSError * _Nullable error) {
+      // Immediately end the call so the user never sees the incoming call UI.
+      [sharedProvider reportCallWithUUID:callUUID
+                             endedAtDate:[NSDate date]
+                                  reason:CXCallEndedReasonRemoteEnded];
+
+      CallKeep *callKeep = [CallKeep allocWithZone:nil];
+      [callKeep sendEventWithNameWrapper:CallKeepDidDisplayIncomingCall
+                                    body:@{
+                                      @"error" : error && error.localizedDescription
+                                          ? error.localizedDescription : @"",
+                                      @"callUUID" : originalUUID,
+                                      @"handle" : handle,
+                                      @"name" : callerName ? callerName : @"",
+                                      @"hasVideo" : @(hasVideo),
+                                      @"fromPushKit" : @(YES),
+                                      @"additionalData" : payload ? payload : @"",
+                                    }];
+      if (completion != nil) {
+        completion();
+      }
+    }];
   }
 }
 
@@ -432,9 +475,24 @@ static NSMutableDictionary<NSString *, dispatch_block_t> *pendingPushTimeouts;
 
   if (!mutablePayload || mutablePayload[@"aps"] != nil) {
     NSLog(@"Do not use the 'alert' format for push type %@.", payload.type);
-    if (completion != nil) {
-      completion();
-    }
+    // Apple requires that every VoIP push MUST call reportNewIncomingCallWithUUID:
+    // before the PushKit completion handler. Report-and-immediately-end to comply.
+    [CallKeep initCallKitProvider];
+    NSUUID *callUUID = [[NSUUID alloc] initWithUUIDString:uuid];
+    CXCallUpdate *callUpdate = [CallKeep createCallUpdate];
+    callUpdate.remoteHandle = [[CXHandle alloc] initWithType:CXHandleTypeGeneric value:uuid];
+    callUpdate.localizedCallerName = @"Unknown";
+
+    [sharedProvider reportNewIncomingCallWithUUID:callUUID
+                                           update:callUpdate
+                                       completion:^(NSError * _Nullable error) {
+      [sharedProvider reportCallWithUUID:callUUID
+                             endedAtDate:[NSDate date]
+                                  reason:CXCallEndedReasonFailed];
+      if (completion != nil) {
+        completion();
+      }
+    }];
     return;
   }
 
@@ -665,6 +723,38 @@ static NSMutableDictionary<NSString *, dispatch_block_t> *pendingPushTimeouts;
 #endif
 
   NSError *error = nil;
+
+  // Try RTCAudioSession first to keep WebRTC state in sync
+  Class rtcAudioSessionClass = NSClassFromString(@"RTCAudioSession");
+  if (rtcAudioSessionClass != nil) {
+    id rtcSession = [rtcAudioSessionClass performSelector:@selector(sharedInstance)];
+    if (rtcSession != nil) {
+      [rtcSession performSelector:@selector(lockForConfiguration)];
+
+      BOOL success = [rtcSession setCategory:AVAudioSessionCategoryPlayAndRecord
+                                 withOptions:AVAudioSessionCategoryOptionAllowBluetooth
+                                       error:&error];
+      if (!success) {
+        NSLog(@"[CallKeep][Audio] RTCAudioSession failed to set category: %@", error);
+        [rtcSession performSelector:@selector(unlockForConfiguration)];
+        return;
+      }
+
+      // overrideOutputAudioPort is not on RTCAudioSession, use AVAudioSession
+      AVAudioSession *avSession = [AVAudioSession sharedInstance];
+      AVAudioSessionPortOverride override =
+          isOn ? AVAudioSessionPortOverrideSpeaker : AVAudioSessionPortOverrideNone;
+      success = [avSession overrideOutputAudioPort:override error:&error];
+      if (!success) {
+        NSLog(@"[CallKeep][Audio] Failed to override audio port: %@", error);
+      }
+
+      [rtcSession performSelector:@selector(unlockForConfiguration)];
+      return;
+    }
+  }
+
+  // Fallback: direct AVAudioSession
   AVAudioSession *session = [AVAudioSession sharedInstance];
 
   // Set audio session category for call use
@@ -832,6 +922,20 @@ static NSMutableDictionary<NSString *, dispatch_block_t> *pendingPushTimeouts;
             withCompletionHandler:nil];
 }
 
++ (BOOL)isCallWithUUIDAlreadyReported:(NSString *)uuidString {
+  CXCallObserver *callObserver = [[CXCallObserver alloc] init];
+  NSUUID *uuid = [[NSUUID alloc] initWithUUIDString:uuidString];
+  if (uuid == nil) {
+    return NO;
+  }
+  for (CXCall *call in callObserver.calls) {
+    if ([call.UUID isEqual:uuid]) {
+      return YES;
+    }
+  }
+  return NO;
+}
+
 + (void)reportNewIncomingCall:(NSString *)uuidString
                        handle:(NSString *)handle
                    handleType:(NSString *)handleType
@@ -844,6 +948,28 @@ static NSMutableDictionary<NSString *, dispatch_block_t> *pendingPushTimeouts;
   NSLog(@"[CallKeep][reportNewIncomingCall] uuidString = %@", uuidString);
 #endif
   [CallKeep initCallKitProvider];
+
+  // Check if a call with this UUID is already known to CallKit.
+  // Reporting a duplicate UUID causes CXErrorCodeIncomingCallErrorCallUUIDAlreadyExists (error 2).
+  if ([CallKeep isCallWithUUIDAlreadyReported:uuidString]) {
+    NSLog(@"[CallKeep][reportNewIncomingCall] call with UUID %@ already exists in CallKit, skipping duplicate report", uuidString);
+    CallKeep *callKeep = [CallKeep allocWithZone:nil];
+    NSString *errorMessage = [NSString stringWithFormat:@"Call with UUID %@ already exists", uuidString];
+    [callKeep sendEventWithNameWrapper:CallKeepDidDisplayIncomingCall
+                                  body:@{
+                                    @"error" : errorMessage,
+                                    @"callUUID" : uuidString,
+                                    @"handle" : handle,
+                                    @"name" : callerName ? callerName : @"",
+                                    @"hasVideo" : @(hasVideo),
+                                    @"fromPushKit" : @(fromPushKit),
+                                    @"additionalData" : payload ? payload : @"",
+                                  }];
+    if (completion != nil) {
+      completion();
+    }
+    return;
+  }
 
   int _handleType = [CallKeep getHandleType:handleType];
   NSUUID *uuid = [[NSUUID alloc] initWithUUIDString:uuidString];
@@ -887,6 +1013,13 @@ static NSMutableDictionary<NSString *, dispatch_block_t> *pendingPushTimeouts;
                              if ([callKeep lessThanIos10_2]) {
                                [callKeep configureAudioSession];
                              }
+                           } else {
+                             // When CallKit rejects the incoming call report (e.g. duplicate UUID,
+                             // filtered by DND, etc.), end the call to prevent a ghost call.
+                             NSLog(@"[CallKeep][reportNewIncomingCall] CallKit returned error for UUID %@: %@", uuidString, error);
+                             [sharedProvider reportCallWithUUID:uuid
+                                                    endedAtDate:[NSDate date]
+                                                         reason:CXCallEndedReasonFailed];
                            }
                            if (completion != nil) {
                              completion();
@@ -959,8 +1092,15 @@ static NSMutableDictionary<NSString *, dispatch_block_t> *pendingPushTimeouts;
   if (settings != nil) {
     appName = settings[@"appName"];
   }
-  CXProviderConfiguration *providerConfiguration =
-      [[CXProviderConfiguration alloc] initWithLocalizedName:appName];
+  CXProviderConfiguration *providerConfiguration;
+  if (@available(iOS 14.0, *)) {
+    // iOS 14+ reads CFBundleName automatically; initWithLocalizedName: is
+    // deprecated.
+    providerConfiguration = [[CXProviderConfiguration alloc] init];
+  } else {
+    providerConfiguration =
+        [[CXProviderConfiguration alloc] initWithLocalizedName:appName];
+  }
   providerConfiguration.supportsVideo = YES;
   providerConfiguration.maximumCallGroups = 3;
   providerConfiguration.maximumCallsPerCallGroup = 1;
@@ -1006,6 +1146,46 @@ static NSMutableDictionary<NSString *, dispatch_block_t> *pendingPushTimeouts;
   NSLog(@"[CallKeep][configureAudioSession] Activating audio session");
 #endif
 
+  // Try to configure via RTCAudioSession (WebRTC's proxy) so its internal
+  // state stays in sync.  Falls back to AVAudioSession when WebRTC is not
+  // linked (e.g. unit-test targets).
+  Class rtcAudioSessionClass = NSClassFromString(@"RTCAudioSession");
+  if (rtcAudioSessionClass != nil) {
+    id rtcSession = [rtcAudioSessionClass performSelector:@selector(sharedInstance)];
+    if (rtcSession != nil) {
+      NSError *error = nil;
+      [rtcSession performSelector:@selector(lockForConfiguration)];
+
+      [rtcSession setCategory:AVAudioSessionCategoryPlayAndRecord
+                  withOptions:AVAudioSessionCategoryOptionAllowBluetooth
+                        error:&error];
+      if (error) {
+        NSLog(@"[CallKeep][configureAudioSession] RTCAudioSession setCategory error: %@", error);
+        error = nil;
+      }
+
+      [rtcSession setMode:AVAudioSessionModeVoiceChat error:&error];
+      if (error) {
+        NSLog(@"[CallKeep][configureAudioSession] RTCAudioSession setMode error: %@", error);
+        error = nil;
+      }
+
+      // Preferred sample rate / buffer duration go on the underlying
+      // AVAudioSession because RTCAudioSession does not expose them.
+      AVAudioSession *avSession = [AVAudioSession sharedInstance];
+      [avSession setPreferredSampleRate:44100.0 error:nil];
+      [avSession setPreferredIOBufferDuration:.005 error:nil];
+
+      [rtcSession performSelector:@selector(unlockForConfiguration)];
+
+#ifdef DEBUG
+      NSLog(@"[CallKeep][configureAudioSession] Configured via RTCAudioSession");
+#endif
+      return;
+    }
+  }
+
+  // Fallback: configure AVAudioSession directly
   AVAudioSession *audioSession = [AVAudioSession sharedInstance];
   [audioSession setCategory:AVAudioSessionCategoryPlayAndRecord
                 withOptions:AVAudioSessionCategoryOptionAllowBluetooth
@@ -1057,48 +1237,32 @@ static NSMutableDictionary<NSString *, dispatch_block_t> *pendingPushTimeouts;
   INPerson *contact;
   NSString *handle;
   NSString *displayName;
-  BOOL isAudioCall;
-  BOOL isVideoCall;
+  BOOL isAudioCall = NO;
+  BOOL isVideoCall = NO;
 
-  // HACK TO AVOID XCODE 10 COMPILE CRASH
-  // REMOVE ON NEXT MAJOR RELEASE OF CALLKIT
-#if __IPHONE_OS_VERSION_MAX_ALLOWED >= 130000
-  // XCode 11
-  //  iOS 13 returns an INStartCallIntent userActivity type
+  // iOS 13+ uses INStartCallIntent; older APIs are deprecated.
   if (@available(iOS 13, *)) {
-    INStartCallIntent *intent = (INStartCallIntent *)interaction.intent;
-    // callCapability is not available on iOS > 13.2, but it is in 13.1
-    // weirdly...
-    if ([intent respondsToSelector:@selector(callCapability)]) {
+    if ([interaction.intent isKindOfClass:[INStartCallIntent class]]) {
+      INStartCallIntent *intent = (INStartCallIntent *)interaction.intent;
       isAudioCall = intent.callCapability == INCallCapabilityAudioCall;
       isVideoCall = intent.callCapability == INCallCapabilityVideoCall;
-    } else {
-      isAudioCall = [userActivity.activityType
-          isEqualToString:INStartAudioCallIntentIdentifier];
-      isVideoCall = [userActivity.activityType
-          isEqualToString:INStartVideoCallIntentIdentifier];
+      contact = [intent.contacts firstObject];
     }
   } else {
-#endif
-    // XCode 10 and below
+    // Fallback for iOS < 13
     isAudioCall = [userActivity.activityType
         isEqualToString:INStartAudioCallIntentIdentifier];
     isVideoCall = [userActivity.activityType
         isEqualToString:INStartVideoCallIntentIdentifier];
-    // HACK TO AVOID XCODE 10 COMPILE CRASH
-    // REMOVE ON NEXT MAJOR RELEASE OF CALLKIT
-#if __IPHONE_OS_VERSION_MAX_ALLOWED >= 130000
-  }
-#endif
-
-  if (isAudioCall) {
-    INStartAudioCallIntent *startAudioCallIntent =
-        (INStartAudioCallIntent *)interaction.intent;
-    contact = [startAudioCallIntent.contacts firstObject];
-  } else if (isVideoCall) {
-    INStartVideoCallIntent *startVideoCallIntent =
-        (INStartVideoCallIntent *)interaction.intent;
-    contact = [startVideoCallIntent.contacts firstObject];
+    if (isAudioCall) {
+      INStartAudioCallIntent *startAudioCallIntent =
+          (INStartAudioCallIntent *)interaction.intent;
+      contact = [startAudioCallIntent.contacts firstObject];
+    } else if (isVideoCall) {
+      INStartVideoCallIntent *startVideoCallIntent =
+          (INStartVideoCallIntent *)interaction.intent;
+      contact = [startVideoCallIntent.contacts firstObject];
+    }
   }
 
   if (contact != nil) {
@@ -1108,7 +1272,7 @@ static NSMutableDictionary<NSString *, dispatch_block_t> *pendingPushTimeouts;
 
   if (handle != nil && handle.length > 0) {
     NSDictionary *userInfo =
-        @{@"handle" : handle, @"name" : displayName, @"video" : @(isVideoCall)};
+        @{@"handle" : handle, @"name" : displayName ? displayName : @"", @"video" : @(isVideoCall)};
 
     CallKeep *callKeep = [CallKeep allocWithZone:nil];
     [callKeep sendEventWithNameWrapper:CallKeepDidReceiveStartCallAction
@@ -1254,6 +1418,19 @@ static NSMutableDictionary<NSString *, dispatch_block_t> *pendingPushTimeouts;
 #ifdef DEBUG
   NSLog(@"[CallKeep][CXProviderDelegate][provider:didActivateAudioSession]");
 #endif
+  // Notify RTCAudioSession that the audio session was activated by CallKit,
+  // so its internal isActive flag and category/mode state stay in sync.
+  Class rtcAudioSessionClass = NSClassFromString(@"RTCAudioSession");
+  if (rtcAudioSessionClass != nil) {
+    id rtcSession = [rtcAudioSessionClass performSelector:@selector(sharedInstance)];
+    if (rtcSession != nil &&
+        [rtcSession respondsToSelector:@selector(audioSessionDidActivate:)]) {
+      [rtcSession performSelector:@selector(audioSessionDidActivate:) withObject:audioSession];
+#ifdef DEBUG
+      NSLog(@"[CallKeep][didActivateAudioSession] Notified RTCAudioSession");
+#endif
+    }
+  }
   [self sendDefaultAudioInterruptionNotificationToStartAudioResource];
   [self configureAudioSession];
   [self sendEventWithNameWrapper:CallKeepDidActivateAudioSession body:@{}];
@@ -1264,6 +1441,18 @@ static NSMutableDictionary<NSString *, dispatch_block_t> *pendingPushTimeouts;
 #ifdef DEBUG
   NSLog(@"[CallKeep][CXProviderDelegate][provider:didDeactivateAudioSession]");
 #endif
+  // Notify RTCAudioSession that the audio session was deactivated by CallKit.
+  Class rtcAudioSessionClass = NSClassFromString(@"RTCAudioSession");
+  if (rtcAudioSessionClass != nil) {
+    id rtcSession = [rtcAudioSessionClass performSelector:@selector(sharedInstance)];
+    if (rtcSession != nil &&
+        [rtcSession respondsToSelector:@selector(audioSessionDidDeactivate:)]) {
+      [rtcSession performSelector:@selector(audioSessionDidDeactivate:) withObject:audioSession];
+#ifdef DEBUG
+      NSLog(@"[CallKeep][didDeactivateAudioSession] Notified RTCAudioSession");
+#endif
+    }
+  }
   [self sendEventWithNameWrapper:CallKeepDidDeactivateAudioSession body:@{}];
 }
 
