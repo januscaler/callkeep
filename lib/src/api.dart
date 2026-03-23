@@ -505,10 +505,7 @@ class FlutterCallkeep extends EventManager {
 
     bool shouldDisplay = true;
     try {
-      final decision = await handler(payload);
-      if (decision != null) {
-        shouldDisplay = decision;
-      }
+      shouldDisplay = await handler(payload);
     } catch (error, stack) {
       logger.e(
         '[CallKeep] PushKit interceptor failed',
