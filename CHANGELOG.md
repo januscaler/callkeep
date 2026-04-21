@@ -2,10 +2,9 @@
 
 -----------------------------------------------
 
-[0.4.5]
-* fix podspec to januscaler_callkeep 
-* fix android build.gradle to januscaler_callkeep 
+[0.4.7]
 * fix pushkittoken  reliability emit
+* fix android build.gradle to januscaler_callkeep 
 [0.4.4]
 * support for pushkit call interceptor
 [0.4.3]
