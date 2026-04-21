@@ -26,6 +26,21 @@ class FlutterCallkeep extends EventManager {
   FutureOr<bool> Function(Map<String, dynamic> payload)?
   _shouldDisplayIncomingPushCall;
 
+  // Caches the most recently received PushKit token so that listeners
+  // registering after the native event has already fired still receive it.
+  CallKeepPushKitToken? _lastPushKitToken;
+
+  @override
+  void on<T extends EventType>(ValueChanged<T> listener) {
+    super.on<T>(listener);
+    if (T == CallKeepPushKitToken) {
+      final cached = _lastPushKitToken;
+      if (cached != null) {
+        listener(cached as T);
+      }
+    }
+  }
+
   @override
   Logger logger = Logger();
 
@@ -596,7 +611,9 @@ class FlutterCallkeep extends EventManager {
         emit(CallKeepDidLoadWithEvents());
         break;
       case 'CallKeepPushKitToken':
-        emit(CallKeepPushKitToken.fromMap(data));
+        final tokenEvent = CallKeepPushKitToken.fromMap(data);
+        _lastPushKitToken = tokenEvent;
+        emit(tokenEvent);
         break;
     }
   }
